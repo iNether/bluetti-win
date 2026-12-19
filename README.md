@@ -6,7 +6,7 @@ talks to the station directly, over Bluetooth or, for Bluetti stations that offe
 it, over Wi-Fi on your own network. No cloud, no account. Windows 11 only.
 
 **[Download the latest release](https://github.com/iNether/PowerMonitor-win/releases)** ·
-[What it does](#what-it-does) · [Stations](#stations) · [Wi-Fi](#wi-fi) · [Inverters](#inverters) · [Other versions](#other-versions)
+[What it does](#what-it-does) · [Stations](#stations) · [Wi-Fi](#wi-fi) · [Inverters](#inverters) · [Local API](#local-api) · [Other versions](#other-versions)
 
 🇺🇦 **In Ukraine?** The outages build adds the planned outage schedules
 (графік погодинних відключень) of Ukraine's grid operators, with a battery
@@ -135,6 +135,68 @@ it has one (Victron and Zendure, while discharging). Sofar, Solis, Voltronic and
 Growatt don't send the battery's size, so they show no time estimate. Voltronic
 inverters send the grid's voltage but not its power. String inverters and
 microinverters, which have no battery, are not supported.
+
+## Local API
+
+**For other apps and scripts.** Power Monitor can answer with what it reads, as
+JSON over HTTP, so a script, a dashboard or another app can use it without
+talking to the station itself. Every brand gives the same shape: a Bluetti
+station, a Deye inverter and a JK battery all read alike. It is off by default
+and only reads; it can't change anything on the station.
+
+Turn it on in Settings, under **Other apps**. It answers on port 8765 (you can
+change it) and only to apps on the same PC. With **Answer on the home network**
+on, other devices can reach it too, but then every request needs the token
+that Settings shows, and Windows may ask whether to let Power Monitor through
+the firewall. **New token** makes a new one; apps with the old one stop working.
+
+Send the token as a header, `Authorization: Bearer <token>`, or for a browser's
+event stream as `?token=<token>` at the end of the address. On the same PC no
+token is needed, but the address has to use `localhost` or `127.0.0.1`.
+
+```
+curl http://localhost:8765/api/v1/status
+curl -H "Authorization: Bearer <token>" http://my-pc:8765/api/v1/status
+```
+
+| Address | What it gives |
+|---|---|
+| `/api/v1/status` | What the station reads now (below). |
+| `/api/v1/history?minutes=60` | The kept readings of the last 1 to 1440 minutes, oldest first: `time`, `inputWatts`, `outputWatts`, `percent`. Empty while **Gather Data (Local)** is off, which `gathering` says. |
+| `/api/v1/events` | [Server-sent events](https://developer.mozilla.org/docs/Web/API/Server-sent_events): the status now and again on each new reading, as `event: status`. |
+| `/api/v1/outages` | The outages build only: the queue's planned outages. |
+| `/api/v1` | The list of addresses. |
+
+`/api/v1/status` looks like this:
+
+```json
+{
+  "schema": 1,
+  "time": "2026-12-18T14:00:05+02:00",
+  "connected": true,
+  "problem": null,
+  "updated": "2026-12-18T14:00:03+02:00",
+  "device": { "brand": "BLUETTI", "model": "AC180", "name": "Kitchen", "kind": "station" },
+  "battery": { "percent": 82, "watts": -120, "volts": null, "amps": null, "capacityWh": 1152,
+               "estimate": "toEmpty", "estimateMinutes": 480 },
+  "input": { "acWatts": 0, "dcWatts": 0, "totalWatts": 0 },
+  "output": { "acWatts": 120, "dcWatts": null, "totalWatts": 120 },
+  "grid": { "watts": null, "volts": null },
+  "outputs": { "ac": { "on": true, "switchable": true }, "dc": { "on": null, "switchable": true } }
+}
+```
+
+- A value the device doesn't send is `null`, never 0. Watts are positive in
+  and out; `battery.watts` is positive while charging and `grid.watts` positive
+  while buying from the grid.
+- `connected` is false while the app can't reach the device, with the reason in
+  `problem`; the other values are then the last ones read, from `updated`.
+- `device.kind` is `station`, `inverter` or `battery`. `name` is the one set in
+  Settings. The serial number is not given out.
+- `estimate` is `toFull`, `toEmpty`, `charged` or null, with `estimateMinutes`,
+  the same time the window shows.
+- `schema` changes only if a field changes meaning or goes away; new fields may
+  be added without a change.
 
 ## Other versions
 

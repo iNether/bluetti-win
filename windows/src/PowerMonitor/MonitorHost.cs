@@ -8,16 +8,19 @@ using Bluetti.Ble;
 using Bluetti.Core;
 using Bluetti.Core.Brands;
 using Bluetti.Core.Inverters;
+using Bluetti.Core.LocalApi;
 using Microsoft.UI.Dispatching;
 
 namespace PowerMonitor;
 
-sealed class MonitorHost : IAsyncDisposable
+sealed class MonitorHost : IAsyncDisposable, IApiData
 {
     readonly DispatcherQueue _ui;
     readonly History _history;
     AppSettings _settings;
     StationMonitor? _monitor;
+    LocalApiServer? _api;
+    ApiOptions? _apiOptions;
     DateTimeOffset _savedAt = DateTimeOffset.Now;
     // Readings came in since the last save; nothing is written while the station is away.
     bool _unsaved;
@@ -55,11 +58,15 @@ sealed class MonitorHost : IAsyncDisposable
     /// <summary>When the current connection attempt started; null once a reading has arrived.</summary>
     public DateTimeOffset? ConnectingSince { get; private set; }
 
+    /// <summary>Why the local API isn't running though it's on (the port is taken), or null.</summary>
+    public string? ApiProblem { get; private set; }
+
     /// <summary>The Settings window saved new settings and the monitor started over with them.</summary>
     public event Action? SettingsApplied;
 
     public void Start()
     {
+        StartApi();
         ConnectingSince = DateTimeOffset.Now;
         ConnectionLog.Write($"Starting over {_settings.Connection}.");
         IStationSource source;
@@ -121,6 +128,7 @@ sealed class MonitorHost : IAsyncDisposable
             Connected = true;
             lock (_history) _unsaved |= _history.SetDevice($"{station.Model}/{station.Serial}");
             Post();
+            _api?.Publish();
         };
         _monitor.ReadingReceived += r =>
         {
@@ -137,6 +145,7 @@ sealed class MonitorHost : IAsyncDisposable
                     if (DateTimeOffset.Now - _savedAt > TimeSpan.FromMinutes(_settings.HistorySaveMinutes)) SaveHistory();
                 }
             Post();
+            _api?.Publish();
         };
         _monitor.Failed += message =>
         {
@@ -144,6 +153,7 @@ sealed class MonitorHost : IAsyncDisposable
             Connected = false;
             Problem = message;
             Post();
+            _api?.Publish();
         };
         _monitor.Start();
         Post();
@@ -238,6 +248,43 @@ sealed class MonitorHost : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Starts, restarts or stops the local API to match the settings. A server that is already
+    /// running with the same options keeps running, so its event streams stay open.
+    /// </summary>
+    void StartApi()
+    {
+        var options = _settings.LocalApiOptions;
+        if (options == _apiOptions && (_api is not null || options is null)) return;
+        StopApi();
+        _apiOptions = options;
+        ApiProblem = null;
+        if (options is null) return;
+        try
+        {
+            _api = LocalApiServer.Start(this, options, ConnectionLog.Write);
+        }
+        catch (System.Net.Sockets.SocketException e)
+        {
+            ConnectionLog.Write($"Local API: {e.Message}");
+            ApiProblem = Loc.F("Port {0} is in use by another app; pick another port.", options.Port);
+        }
+    }
+
+    void StopApi()
+    {
+        if (_api is not { } api) return;
+        _api = null;
+        // Stopping only closes sockets; it doesn't wait on the station.
+        api.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
+
+    ApiState IApiData.State() => new(Latest, Station, StationName, Connected, Problem, Estimate, DateTimeOffset.Now);
+
+    IReadOnlyList<HistoryPoint> IApiData.History(double seconds) => _settings.GatherData ? HistoryPoints(seconds) : [];
+
+    bool IApiData.Gathering => _settings.GatherData;
+
     /// <summary>Reads now instead of waiting for the next poll.</summary>
     public void Refresh() => _monitor?.Refresh();
 
@@ -277,6 +324,7 @@ sealed class MonitorHost : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        StopApi();
         await StopMonitorAsync();
         SaveNow();
     }
