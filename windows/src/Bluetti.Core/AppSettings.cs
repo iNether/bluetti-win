@@ -130,6 +130,21 @@ public sealed record AppSettings
     public Bluetti.Core.LocalApi.ApiOptions? LocalApiOptions =>
         LocalApi && !string.IsNullOrEmpty(LocalApiToken) ? new(LocalApiPort, LocalApiLan, LocalApiToken) : null;
 
+    /// <summary>Home Assistant over MQTT (<see cref="Mqtt.MqttBridge"/>). Off by default.</summary>
+    public bool Mqtt { get; set; }
+    public string MqttHost { get; set; } = "";
+    public int MqttPort { get; set; } = Bluetti.Core.Mqtt.MqttBridge.DefaultPort;
+    public bool MqttTls { get; set; }
+    public string? MqttUser { get; set; }
+    /// <summary>The broker password, encrypted for the Windows user (<see cref="ProtectedText"/>); never in plain text.</summary>
+    public string? MqttPasswordProtected { get; set; }
+    /// <summary>This app's random id on the broker, made the first time MQTT is turned on.</summary>
+    public string? MqttId { get; set; }
+
+    /// <summary>True while MQTT is on and has a broker and an id.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool MqttReady => Mqtt && !string.IsNullOrWhiteSpace(MqttHost) && !string.IsNullOrEmpty(MqttId);
+
     /// <summary>The chart's span, no longer than the history kept.</summary>
     public double ChartRangeKept => Math.Min(ChartRange, HistoryKeepMinutes * 60.0);
 
@@ -185,6 +200,7 @@ public sealed record AppSettings
             if (s is not null && s.Secrets is null) s = s with { Secrets = [] };
             if (s is not null && s.ChartTopWatts is not (>= ChartScale.MinTop and <= ChartScale.MaxTop)) s = s with { ChartTopWatts = null };
             if (s is not null && s.InverterEfficiency is not (>= MinEfficiency and <= MaxEfficiency)) s = s with { InverterEfficiency = DefaultEfficiency };
+            if (s is not null && s.MqttPort is not (>= 1 and <= 65535)) s = s with { MqttPort = Bluetti.Core.Mqtt.MqttBridge.DefaultPort };
             if (s is not null && s.LocalApiPort is not (>= Bluetti.Core.LocalApi.LocalApiServer.MinPort and <= 65535)) s = s with { LocalApiPort = Bluetti.Core.LocalApi.LocalApiServer.DefaultPort };
             return s;
         }

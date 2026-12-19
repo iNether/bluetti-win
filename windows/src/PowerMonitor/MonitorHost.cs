@@ -9,6 +9,7 @@ using Bluetti.Core;
 using Bluetti.Core.Brands;
 using Bluetti.Core.Inverters;
 using Bluetti.Core.LocalApi;
+using Bluetti.Core.Mqtt;
 using Microsoft.UI.Dispatching;
 
 namespace PowerMonitor;
@@ -21,6 +22,8 @@ sealed class MonitorHost : IAsyncDisposable, IApiData
     StationMonitor? _monitor;
     LocalApiServer? _api;
     ApiOptions? _apiOptions;
+    MqttBridge? _mqtt;
+    MqttSettings? _mqttSettings;
     DateTimeOffset _savedAt = DateTimeOffset.Now;
     // Readings came in since the last save; nothing is written while the station is away.
     bool _unsaved;
@@ -61,12 +64,20 @@ sealed class MonitorHost : IAsyncDisposable, IApiData
     /// <summary>Why the local API isn't running though it's on (the port is taken), or null.</summary>
     public string? ApiProblem { get; private set; }
 
+    /// <summary>Home Assistant over MQTT: connected to the broker now.</summary>
+    public bool MqttConnected => _mqtt?.Connected == true;
+
+    /// <summary>Why MQTT isn't connected though it's on, or null.</summary>
+    public string? MqttProblem => _mqtt is null ? _mqttSetupProblem : _mqtt.Problem;
+    string? _mqttSetupProblem;
+
     /// <summary>The Settings window saved new settings and the monitor started over with them.</summary>
     public event Action? SettingsApplied;
 
     public void Start()
     {
         StartApi();
+        StartMqtt();
         ConnectingSince = DateTimeOffset.Now;
         ConnectionLog.Write($"Starting over {_settings.Connection}.");
         IStationSource source;
@@ -128,7 +139,7 @@ sealed class MonitorHost : IAsyncDisposable, IApiData
             Connected = true;
             lock (_history) _unsaved |= _history.SetDevice($"{station.Model}/{station.Serial}");
             Post();
-            _api?.Publish();
+            PublishOut();
         };
         _monitor.ReadingReceived += r =>
         {
@@ -145,7 +156,7 @@ sealed class MonitorHost : IAsyncDisposable, IApiData
                     if (DateTimeOffset.Now - _savedAt > TimeSpan.FromMinutes(_settings.HistorySaveMinutes)) SaveHistory();
                 }
             Post();
-            _api?.Publish();
+            PublishOut();
         };
         _monitor.Failed += message =>
         {
@@ -153,7 +164,7 @@ sealed class MonitorHost : IAsyncDisposable, IApiData
             Connected = false;
             Problem = message;
             Post();
-            _api?.Publish();
+            PublishOut();
         };
         _monitor.Start();
         Post();
@@ -279,6 +290,43 @@ sealed class MonitorHost : IAsyncDisposable, IApiData
         api.DisposeAsync().AsTask().GetAwaiter().GetResult();
     }
 
+    /// <summary>A new reading or state for the local API and Home Assistant.</summary>
+    void PublishOut()
+    {
+        _api?.Publish();
+        _mqtt?.Publish();
+    }
+
+    /// <summary>Starts, restarts or stops Home Assistant over MQTT to match the settings.</summary>
+    void StartMqtt()
+    {
+        MqttSettings? wanted = null;
+        _mqttSetupProblem = null;
+        if (_settings.MqttReady)
+        {
+            string? password = null;
+            if (!string.IsNullOrEmpty(_settings.MqttUser) && _settings.MqttPasswordProtected is { } stored)
+            {
+                password = ProtectedText.Unprotect(stored);
+                if (password is null) _mqttSetupProblem = Loc.T("The saved MQTT password can't be read on this PC; enter it again in Settings.");
+            }
+            wanted = new MqttSettings(_settings.MqttHost.Trim(), _settings.MqttPort, _settings.MqttTls,
+                string.IsNullOrEmpty(_settings.MqttUser) ? null : _settings.MqttUser, password, _settings.MqttId!);
+        }
+        if (wanted == _mqttSettings && (_mqtt is not null || wanted is null)) return;
+        if (_mqtt is { } old)
+        {
+            _mqtt = null;
+            old.StatusChanged -= Post;
+            // Says offline to the broker in the background; nothing waits on it.
+            _ = old.DisposeAsync().AsTask();
+        }
+        _mqttSettings = wanted;
+        if (wanted is null) return;
+        _mqtt = MqttBridge.Start(this, wanted, ConnectionLog.Write);
+        _mqtt.StatusChanged += Post;
+    }
+
     ApiState IApiData.State() => new(Latest, Station, StationName, Connected, Problem, Estimate, DateTimeOffset.Now);
 
     IReadOnlyList<HistoryPoint> IApiData.History(double seconds) => _settings.GatherData ? HistoryPoints(seconds) : [];
@@ -325,6 +373,11 @@ sealed class MonitorHost : IAsyncDisposable, IApiData
     public async ValueTask DisposeAsync()
     {
         StopApi();
+        if (_mqtt is { } mqtt)
+        {
+            _mqtt = null;
+            await mqtt.DisposeAsync();
+        }
         await StopMonitorAsync();
         SaveNow();
     }
