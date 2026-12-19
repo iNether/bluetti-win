@@ -6,7 +6,7 @@ talks to the station directly, over Bluetooth or, for Bluetti stations that offe
 it, over Wi-Fi on your own network. No cloud, no account. Windows 11 only.
 
 **[Download the latest release](https://github.com/iNether/PowerMonitor-win/releases)** ·
-[What it does](#what-it-does) · [Planned outages](#planned-outages) · [Stations](#stations) · [Wi-Fi](#wi-fi) · [Inverters](#inverters) · [Local API](#local-api) · [Other versions](#other-versions)
+[What it does](#what-it-does) · [Planned outages](#planned-outages) · [Stations](#stations) · [Wi-Fi](#wi-fi) · [Inverters](#inverters) · [Local API](#local-api) · [Home Assistant](#home-assistant) · [Other versions](#other-versions)
 
 🇺🇦 This is the `ukraine` branch, the outages build: it adds the
 [planned outage schedules](#planned-outages) (графік погодинних відключень) of
@@ -230,6 +230,35 @@ curl -H "Authorization: Bearer <token>" http://my-pc:8765/api/v1/status
   the same time the window shows.
 - `schema` changes only if a field changes meaning or goes away; new fields may
   be added without a change.
+
+## Home Assistant
+
+**Over MQTT, read only.** Power Monitor can send what it reads to an MQTT broker,
+such as Home Assistant's Mosquitto add-on, and Home Assistant then finds the
+station by itself through MQTT discovery: one device per station, with a sensor
+for each value the station sends. It is off by default.
+
+Turn it on in Settings, under **Other apps**: enter the broker's address and
+port (1883, or 8883 with **Encrypt with TLS**) and, if the broker asks for one,
+a user name and password. The password is kept encrypted for your Windows user
+and is never written to a log. With TLS the broker needs a certificate that
+Windows trusts.
+
+- **Sensors:** battery level, battery power, voltage and current, capacity, time
+  to full and time to empty, AC, DC and total input and output, and grid power
+  and voltage, each only once the station sends it. AC and DC outputs show as on
+  or off.
+- **Availability:** the sensors show as unavailable while Power Monitor is closed
+  or can't reach the station.
+- **Topics:** the state is the local API's status JSON on
+  `powermonitor/<device>/state`, retained, and discovery uses the
+  `homeassistant/` prefix. `powermonitor/<id>/availability` says `online` or
+  `offline`.
+- **Outages build:** a second device, **Planned outages**, with whether the grid
+  is planned off now, when the next outage starts and when the current one ends,
+  and the queue.
+
+Names are in English, as Home Assistant's own are; you can rename them there.
 
 ## Other versions
 

@@ -12,6 +12,7 @@ using Bluetti.Core;
 using Bluetti.Core.Brands;
 using Bluetti.Core.Inverters;
 using Bluetti.Core.LocalApi;
+using Bluetti.Core.Mqtt;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
@@ -84,6 +85,19 @@ sealed class SettingsWindow : Window
     readonly TextBlock _apiNote = new() { Style = Style("CaptionTextBlockStyle"), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
         MaxWidth = 480, HorizontalAlignment = HorizontalAlignment.Left };
     readonly StackPanel _apiPanel = new() { Spacing = 16 };
+
+    // Home Assistant over MQTT.
+    readonly ToggleSwitch _mqtt = new();
+    readonly TextBox _mqttHost = new() { Header = Loc.T("Broker"), PlaceholderText = "homeassistant.local", Width = 260,
+        HorizontalAlignment = HorizontalAlignment.Left };
+    readonly NumberBox _mqttPort = new() { Header = Loc.T("Port"), Minimum = 1, Maximum = 65535, Width = 120,
+        HorizontalAlignment = HorizontalAlignment.Left, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Hidden };
+    readonly ToggleSwitch _mqttTls = new();
+    readonly TextBox _mqttUser = new() { Header = Loc.T("User name"), Width = 260, HorizontalAlignment = HorizontalAlignment.Left };
+    readonly PasswordBox _mqttPassword = new() { Header = Loc.T("Password"), Width = 260, HorizontalAlignment = HorizontalAlignment.Left };
+    readonly TextBlock _mqttNote = new() { Style = Style("CaptionTextBlockStyle"), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
+        MaxWidth = 480, HorizontalAlignment = HorizontalAlignment.Left };
+    readonly StackPanel _mqttPanel = new() { Spacing = 16 };
     readonly ToggleSwitch _showChart = new();
     readonly ToggleSwitch _debugLog = new();
     readonly ComboBox _saveEvery = new() { Header = Loc.T("Save the history every"), Width = 260 };
@@ -147,7 +161,7 @@ sealed class SettingsWindow : Window
         AppIcon.Apply(AppWindow);
         SystemBackdrop = new MicaBackdrop();
 
-        foreach (var t in new[] { _scanStatus, _testStatus, _intervalNote, _packsNote, _gridWifiNote, _queueStatus, _nameNote, _addressNote, _inverterNote, _inverterHelp, _apiNote })
+        foreach (var t in new[] { _scanStatus, _testStatus, _intervalNote, _packsNote, _gridWifiNote, _queueStatus, _nameNote, _addressNote, _inverterNote, _inverterHelp, _apiNote, _mqttNote })
             _theme.Set(t, TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
         _theme.Set(_error, TextBlock.ForegroundProperty, "SystemFillColorCriticalBrush");
 
@@ -207,6 +221,26 @@ sealed class SettingsWindow : Window
         _apiPanel.Children.Add(_apiLan);
         _apiPanel.Children.Add(tokenRow);
         _apiPanel.Children.Add(_apiNote);
+        Describe(_mqtt, Loc.T("Home Assistant over MQTT"), null,
+            Loc.T("Sends what Power Monitor reads to an MQTT broker, where Home Assistant finds the station by itself. Only reads."));
+        Describe(_mqttTls, Loc.T("Encrypt with TLS"), null, Loc.T("The broker needs a certificate Windows trusts."));
+        _mqtt.Toggled += (_, _) => ShowMqtt();
+        _mqttTls.Toggled += (_, _) =>
+        {
+            // Follow the usual ports unless another one was typed.
+            if (_mqttTls.IsOn && _mqttPort.Value == MqttBridge.DefaultPort) _mqttPort.Value = MqttBridge.DefaultTlsPort;
+            else if (!_mqttTls.IsOn && _mqttPort.Value == MqttBridge.DefaultTlsPort) _mqttPort.Value = MqttBridge.DefaultPort;
+        };
+        var brokerRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        brokerRow.Children.Add(_mqttHost);
+        brokerRow.Children.Add(_mqttPort);
+        var userRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        userRow.Children.Add(_mqttUser);
+        userRow.Children.Add(_mqttPassword);
+        _mqttPanel.Children.Add(brokerRow);
+        _mqttPanel.Children.Add(userRow);
+        _mqttPanel.Children.Add(_mqttTls);
+        _mqttPanel.Children.Add(_mqttNote);
         Describe(_batteryOnStrip, Loc.T("Battery icon on the taskbar"), null,
             Loc.T("Left of the text, like the weather's icon. Red below 20 % unless charging."));
         Describe(_gridOnStrip, Loc.T("Show grid voltage while charging"), null,
@@ -412,7 +446,7 @@ sealed class SettingsWindow : Window
         _outagePanel.Children.Insert(_outagePanel.Children.IndexOf(_outageCredit), _scheduleColours);
         _outagePanel.Children.Add(_onlyPanel);
         root.Children.Add(Group(Loc.T("Planned outages"), _outagesOn, _outagePanel));
-        root.Children.Add(Group(Loc.T("Other apps"), _api, _apiPanel));
+        root.Children.Add(Group(Loc.T("Other apps"), _api, _apiPanel, _mqtt, _mqttPanel));
         var scroll = new ScrollViewer { Content = root };
         var shadow = new ThemeShadow();
         shadow.Receivers.Add(scroll);
@@ -466,6 +500,12 @@ sealed class SettingsWindow : Window
         _apiLan.IsOn = _draft.LocalApiLan;
         _apiPort.Value = _draft.LocalApiPort;
         ShowApi();
+        _mqtt.IsOn = _draft.Mqtt;
+        _mqttHost.Text = _draft.MqttHost;
+        _mqttPort.Value = _draft.MqttPort;
+        _mqttTls.IsOn = _draft.MqttTls;
+        _mqttUser.Text = _draft.MqttUser ?? "";
+        ShowMqtt();
         _showChart.Visibility = _draft.GatherData ? Visibility.Visible : Visibility.Collapsed;
         _saveEvery.SelectedIndex = Math.Max(0, Array.IndexOf(AppSettings.SaveChoices, _draft.HistorySaveMinutes));
         _saveEvery.IsEnabled = _gather.IsOn;
@@ -971,6 +1011,20 @@ sealed class SettingsWindow : Window
         }
     }
 
+    /// <summary>The MQTT part of Settings follows its switch; the note says how it's going.</summary>
+    void ShowMqtt()
+    {
+        _mqttPanel.Visibility = _mqtt.IsOn ? Visibility.Visible : Visibility.Collapsed;
+        _mqttPassword.PlaceholderText = string.IsNullOrEmpty(_draft.MqttPasswordProtected) ? "" : Loc.T("Saved; type to change it");
+        var lines = new List<string> { Loc.T("Topics start with powermonitor/, and Home Assistant's discovery prefix is homeassistant.") };
+        if (_host.Settings.Mqtt)
+        {
+            if (_host.MqttConnected) lines.Add(Loc.F("Connected to {0}.", _host.Settings.MqttHost));
+            else if (_host.MqttProblem is { } problem) lines.Add(problem);
+        }
+        _mqttNote.Text = string.Join("\n", lines);
+    }
+
     /// <summary>The API's part of Settings follows its switch; the note says where to read it.</summary>
     void ShowApi()
     {
@@ -1008,6 +1062,13 @@ sealed class SettingsWindow : Window
         if (inverter && typed is null)
         {
             _error.Text = inverterError;
+            return;
+        }
+        var mqttHost = _mqttHost.Text.Trim();
+        if (_mqtt.IsOn && (mqttHost.Length == 0 ? Loc.T("Enter the MQTT broker's address, such as homeassistant.local.")
+                : SettingsRules.CheckHost(mqttHost)) is { } mqttWrong)
+        {
+            _error.Text = mqttWrong;
             return;
         }
         var range = _limits.Range;
@@ -1066,6 +1127,16 @@ sealed class SettingsWindow : Window
             LocalApiLan = _apiLan.IsOn,
             LocalApiPort = double.IsNaN(_apiPort.Value) ? LocalApiServer.DefaultPort
                 : (int)Math.Clamp(Math.Round(_apiPort.Value), LocalApiServer.MinPort, 65535),
+            Mqtt = _mqtt.IsOn,
+            MqttHost = mqttHost,
+            MqttPort = double.IsNaN(_mqttPort.Value) ? (_mqttTls.IsOn ? MqttBridge.DefaultTlsPort : MqttBridge.DefaultPort)
+                : (int)Math.Clamp(Math.Round(_mqttPort.Value), 1, 65535),
+            MqttTls = _mqttTls.IsOn,
+            MqttUser = _mqttUser.Text.Trim() is { Length: > 0 } user ? user : null,
+            // An empty box keeps the saved password; with no user name there's no password either.
+            MqttPasswordProtected = _mqttUser.Text.Trim().Length == 0 ? null
+                : _mqttPassword.Password.Length > 0 ? ProtectedText.Protect(_mqttPassword.Password) : _draft.MqttPasswordProtected,
+            MqttId = _mqtt.IsOn ? _draft.MqttId ?? HomeAssistant.NewInstallId() : _draft.MqttId,
             HistorySaveMinutes = _saveEvery.SelectedIndex >= 0 ? AppSettings.SaveChoices[_saveEvery.SelectedIndex] : 30,
             HistoryKeepMinutes = _keep.SelectedIndex >= 0 ? AppSettings.KeepChoices[_keep.SelectedIndex] : 1440,
             ChartTopWatts = _fit.SelectedIndex == 1 && !double.IsNaN(_fitTop.Value)

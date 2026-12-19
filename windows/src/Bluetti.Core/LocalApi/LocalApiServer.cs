@@ -29,7 +29,15 @@ public interface IApiData
 
     /// <summary>The planned outages as JSON, in builds that have them; null otherwise.</summary>
     string? OutagesJson() => null;
+
+    /// <summary>The planned outage now and next, in builds that have them; null otherwise (Home Assistant).</summary>
+    OutageNow? Outage() => null;
 }
+
+/// <param name="Off">The grid is planned off now.</param>
+/// <param name="NextStart">When the next outage starts (after the current one, if one is on).</param>
+/// <param name="End">When the current outage is planned to end, or else the next one.</param>
+public sealed record OutageNow(string Queue, bool Off, DateTimeOffset? NextStart, DateTimeOffset? End);
 
 /// <param name="Port">The TCP port; 0 picks a free one (tests).</param>
 /// <param name="Lan">Listen on the home network too; every request then needs the token.</param>
