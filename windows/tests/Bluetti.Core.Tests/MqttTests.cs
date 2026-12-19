@@ -123,7 +123,7 @@ sealed class FakeBroker : IAsyncDisposable
     }
 
     /// <summary>Sends a message to every client, as if someone published it.</summary>
-    public async Task SendAsync(string topic, string payload, int qos = 0)
+    public async Task SendAsync(string topic, string payload, int qos = 0, bool retain = false)
     {
         var t = Encoding.UTF8.GetBytes(topic);
         var p = Encoding.UTF8.GetBytes(payload);
@@ -131,7 +131,7 @@ sealed class FakeBroker : IAsyncDisposable
         body.AddRange(t);
         if (qos > 0) body.AddRange(new byte[] { 0, 7 });
         body.AddRange(p);
-        var packet = new List<byte> { (byte)(0x30 | qos << 1), (byte)body.Count };
+        var packet = new List<byte> { (byte)(0x30 | qos << 1 | (retain ? 1 : 0)), (byte)body.Count };
         packet.AddRange(body);
         NetworkStream[] clients;
         lock (_clients) clients = [.. _clients];
@@ -197,7 +197,7 @@ public class MqttClientTests
         await using var broker = new FakeBroker();
         await using var client = await MqttClient.ConnectAsync(new MqttConnectOptions("127.0.0.1", broker.Port, false, "c"), CancellationToken.None);
         var received = new TaskCompletionSource<(string, string)>();
-        client.Received += (t, p) => received.TrySetResult((t, Encoding.UTF8.GetString(p)));
+        client.Received += (t, p, _) => received.TrySetResult((t, Encoding.UTF8.GetString(p)));
         await client.SubscribeAsync(["homeassistant/status"]);
         var until = DateTime.UtcNow.AddSeconds(5);
         while (!broker.Subscribed.Contains("homeassistant/status") && DateTime.UtcNow < until) await Task.Delay(20);
@@ -296,8 +296,16 @@ public class MqttBridgeTests
 {
     sealed class Data : IApiData
     {
-        public Reading? Reading = new() { Model = "AC180", Soc = 70, AcIn = 0, AcOut = 100, DcIn = 200 };
+        public Reading? Reading = new() { Model = "AC180", Soc = 70, AcIn = 0, AcOut = 100, DcIn = 200, AcOn = true, DcOn = false,
+            CanSwitch = new HashSet<Output> { Output.Ac, Output.Dc } };
         public OutageNow? Outages;
+        public readonly ConcurrentQueue<(Output, bool, string)> Switches = new();
+        public bool RemoteControl => true;
+        public Task<SwitchResult> SwitchAsync(Output output, bool on, string source, CancellationToken ct)
+        {
+            Switches.Enqueue((output, on, source));
+            return Task.FromResult(new SwitchResult("ok", on, true, ""));
+        }
         public ApiState State() => new(Reading, new StationInfo("AC180", "2300000000001"), "Kitchen", true, null, null, DateTimeOffset.Now);
         public IReadOnlyList<HistoryPoint> History(double seconds) => [];
         public bool Gathering => false;
@@ -383,6 +391,54 @@ public class MqttBridgeTests
         var until = DateTime.UtcNow.AddSeconds(10);
         while (broker.Published.Count(m => m.Topic.EndsWith("/battery/config")) == configs && DateTime.UtcNow < until) await Task.Delay(20);
         Assert.Equal(configs + 1, broker.Published.Count(m => m.Topic.EndsWith("/battery/config")));
+    }
+
+    [Fact]
+    public async Task WithRemoteControlTheOutputsAreSwitches()
+    {
+        await using var broker = new FakeBroker();
+        var data = new Data();
+        await using var bridge = MqttBridge.Start(data, new MqttSettings("127.0.0.1", broker.Port, false, null, null, "ab12", Control: true));
+        var config = await broker.WaitForAsync(m => m.Topic == $"homeassistant/switch/{Id}/ac_output/config");
+        var j = JsonDocument.Parse(config.Payload).RootElement;
+        Assert.Equal($"powermonitor/{Id}/ac/set", j.GetProperty("command_topic").GetString());
+        Assert.Equal("ON", j.GetProperty("payload_on").GetString());
+        // The sensor kind goes away: an empty retained config.
+        Assert.Contains(broker.Published, m => m.Topic == $"homeassistant/binary_sensor/{Id}/ac_output/config" && m.Payload == "" && m.Retain);
+        Assert.Contains("powermonitor/+/ac/set", broker.Subscribed);
+
+        await broker.SendAsync($"powermonitor/{Id}/ac/set", "OFF");
+        var until = DateTime.UtcNow.AddSeconds(5);
+        while (data.Switches.IsEmpty && DateTime.UtcNow < until) await Task.Delay(20);
+        Assert.Equal((Output.Ac, false, "Home Assistant (MQTT)"), Assert.Single(data.Switches));
+    }
+
+    [Fact]
+    public async Task KeptAndStrangeCommandsSwitchNothing()
+    {
+        await using var broker = new FakeBroker();
+        var data = new Data();
+        await using var bridge = MqttBridge.Start(data, new MqttSettings("127.0.0.1", broker.Port, false, null, null, "ab12", Control: true));
+        await broker.WaitForAsync(m => m.Topic == HomeAssistant.StateTopic(Id));
+        await broker.SendAsync($"powermonitor/{Id}/ac/set", "OFF", retain: true); // left on the broker from before
+        await broker.SendAsync($"powermonitor/{Id}/ac/set", "maybe");
+        await broker.SendAsync("powermonitor/pm_000000000000/ac/set", "OFF"); // another device
+        await Task.Delay(500);
+        Assert.Empty(data.Switches);
+    }
+
+    [Fact]
+    public async Task WithoutRemoteControlTheOutputsOnlyShow()
+    {
+        await using var broker = new FakeBroker();
+        var data = new Data();
+        await using var bridge = MqttBridge.Start(data, new MqttSettings("127.0.0.1", broker.Port, false, null, null, "ab12"));
+        await broker.WaitForAsync(m => m.Topic == $"homeassistant/binary_sensor/{Id}/ac_output/config" && m.Payload.Length > 0);
+        Assert.Contains(broker.Published, m => m.Topic == $"homeassistant/switch/{Id}/ac_output/config" && m.Payload == "");
+        Assert.DoesNotContain("powermonitor/+/ac/set", broker.Subscribed);
+        await broker.SendAsync($"powermonitor/{Id}/ac/set", "OFF");
+        await Task.Delay(300);
+        Assert.Empty(data.Switches);
     }
 
     [Fact]

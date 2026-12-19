@@ -12,6 +12,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Channels;
 
 namespace Bluetti.Core.LocalApi;
@@ -32,6 +33,16 @@ public interface IApiData
 
     /// <summary>The planned outage now and next, in builds that have them; null otherwise (Home Assistant).</summary>
     OutageNow? Outage() => null;
+
+    /// <summary>
+    /// Switches an output for another app or Home Assistant, if Settings' Allow remote control
+    /// is on, and logs it. <paramref name="source"/> says who asked, for control.log.
+    /// </summary>
+    Task<SwitchResult> SwitchAsync(Output output, bool on, string source, CancellationToken ct) =>
+        Task.FromResult(SwitchResult.Refused("remote_control_off", "Remote control is off in Power Monitor's Settings."));
+
+    /// <summary>Settings' Allow remote control.</summary>
+    bool RemoteControl => false;
 }
 
 /// <param name="Off">The grid is planned off now.</param>
@@ -188,6 +199,8 @@ public sealed class LocalApiServer : IAsyncDisposable
             request = await HttpRequest.ReadAsync(stream, MaxHeader, MaxBody, timeout.Token);
         }
         var ct = _stop.Token;
+        if (request is not null && client.Client.RemoteEndPoint is IPEndPoint peer)
+            request.Remote = peer.Address.IsIPv4MappedToIPv6 ? peer.Address.MapToIPv4() : peer.Address;
         if (request is null)
         {
             await RespondAsync(stream, 400, ApiJson.Error("bad_request", "Not an HTTP request this server understands."), ct);
@@ -229,6 +242,9 @@ public sealed class LocalApiServer : IAsyncDisposable
             case "/api/v1/outages" when outages() is not null:
                 if (await GetOnlyAsync(stream, request, ct)) await RespondAsync(stream, 200, outages()!, ct);
                 break;
+            case "/api/v1/outputs/ac" or "/api/v1/outputs/dc":
+                await SwitchAsync(stream, request, request.Path.EndsWith("ac") ? Output.Ac : Output.Dc, ct);
+                break;
             case "/api/v1/events":
                 if (await GetOnlyAsync(stream, request, ct)) await StreamEventsAsync(stream, ct);
                 break;
@@ -236,6 +252,52 @@ public sealed class LocalApiServer : IAsyncDisposable
                 await RespondAsync(stream, 404, ApiJson.Error("not_found", "No such endpoint. See /api/v1."), ct);
                 break;
         }
+    }
+
+    /// <summary>
+    /// POST {"on": true|false}. Needs Settings' Allow remote control and the token in the
+    /// Authorization header, even on this PC; the token in the address isn't enough here.
+    /// </summary>
+    async Task SwitchAsync(Stream stream, HttpRequest request, Output output, CancellationToken ct)
+    {
+        if (request.Method != "POST")
+        {
+            await RespondAsync(stream, 405, ApiJson.Error("method_not_allowed", "Switch an output with POST."), ct, "Allow: POST\r\n");
+            return;
+        }
+        if (!HasToken(request, headerOnly: true))
+        {
+            await RespondAsync(stream, 401, ApiJson.Error("unauthorized",
+                "Switching needs the token from Settings as \"Authorization: Bearer <token>\", also on this PC."), ct, "WWW-Authenticate: Bearer\r\n");
+            return;
+        }
+        if (!_data.RemoteControl)
+        {
+            await RespondAsync(stream, 403, ApiJson.Error("remote_control_off", "Remote control is off in Power Monitor's Settings."), ct);
+            return;
+        }
+        if (!(request.Headers.GetValueOrDefault("Content-Type") ?? "").StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+        {
+            await RespondAsync(stream, 415, ApiJson.Error("bad_request", "Send JSON: {\"on\": true} or {\"on\": false}."), ct);
+            return;
+        }
+        bool on;
+        try
+        {
+            using var doc = JsonDocument.Parse(request.Body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("on", out var value)
+                || value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new JsonException();
+            on = value.GetBoolean();
+        }
+        catch (JsonException)
+        {
+            await RespondAsync(stream, 400, ApiJson.Error("bad_request", "Send JSON: {\"on\": true} or {\"on\": false}."), ct);
+            return;
+        }
+        var from = _options.Lan && request.Remote is { } remote && !IPAddress.IsLoopback(remote) ? $"API from {remote}" : "API on this PC";
+        var result = await _data.SwitchAsync(output, on, from, ct);
+        await RespondAsync(stream, result.Done ? 200 : result.Code == "failed" ? 502 : 409, ApiJson.Switched(output, result), ct);
     }
 
     static async Task<bool> GetOnlyAsync(Stream stream, HttpRequest request, CancellationToken ct)
@@ -285,12 +347,12 @@ public sealed class LocalApiServer : IAsyncDisposable
 
     static string Event(string json) => $"event: status\ndata: {json}\n\n";
 
-    bool HasToken(HttpRequest request)
+    bool HasToken(HttpRequest request, bool headerOnly = false)
     {
         string? given = null;
         if (request.Headers.TryGetValue("Authorization", out var auth) && auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
             given = auth[7..].Trim();
-        else if (request.Query.TryGetValue(TokenParameter, out var q))
+        else if (!headerOnly && request.Query.TryGetValue(TokenParameter, out var q))
             given = q;
         return given is not null && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(given), Encoding.UTF8.GetBytes(_options.Token));
     }
@@ -305,7 +367,7 @@ public sealed class LocalApiServer : IAsyncDisposable
     static readonly Dictionary<int, string> Reasons = new()
     {
         [200] = "OK", [400] = "Bad Request", [401] = "Unauthorized", [403] = "Forbidden", [404] = "Not Found",
-        [405] = "Method Not Allowed", [409] = "Conflict", [413] = "Content Too Large", [415] = "Unsupported Media Type",
+        [405] = "Method Not Allowed", [502] = "Bad Gateway", [409] = "Conflict", [413] = "Content Too Large", [415] = "Unsupported Media Type",
         [503] = "Service Unavailable",
     };
 
@@ -346,6 +408,8 @@ public sealed class HttpRequest
     public required IReadOnlyDictionary<string, string> Query { get; init; }
     public required IReadOnlyDictionary<string, string> Headers { get; init; }
     public byte[] Body { get; init; } = [];
+    /// <summary>Who sent it, for control.log.</summary>
+    public IPAddress? Remote { get; set; }
     public string? Host => Headers.GetValueOrDefault("Host");
 
     /// <summary>The request, or null when it is malformed or too large.</summary>

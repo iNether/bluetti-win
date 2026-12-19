@@ -142,7 +142,7 @@ microinverters, which have no battery, are not supported.
 JSON over HTTP, so a script, a dashboard or another app can use it without
 talking to the station itself. Every brand gives the same shape: a Bluetti
 station, a Deye inverter and a JK battery all read alike. It is off by default
-and only reads; it can't change anything on the station.
+and only reads, unless you also allow remote control (below).
 
 Turn it on in Settings, under **Other apps**. It answers on port 8765 (you can
 change it) and only to apps on the same PC. With **Answer on the home network**
@@ -165,6 +165,7 @@ curl -H "Authorization: Bearer <token>" http://my-pc:8765/api/v1/status
 | `/api/v1/history?minutes=60` | The kept readings of the last 1 to 1440 minutes, oldest first: `time`, `inputWatts`, `outputWatts`, `percent`. Empty while **Gather Data (Local)** is off, which `gathering` says. |
 | `/api/v1/events` | [Server-sent events](https://developer.mozilla.org/docs/Web/API/Server-sent_events): the status now and again on each new reading, as `event: status`. |
 | `/api/v1/outages` | The outages build only: the queue's planned outages. |
+| `/api/v1/outputs/ac`, `/api/v1/outputs/dc` | `POST` with `{"on": true}` or `{"on": false}` switches the output, with **Allow remote control** on. See [Remote control](#remote-control). |
 | `/api/v1` | The list of addresses. |
 
 `/api/v1/status` looks like this:
@@ -195,15 +196,17 @@ curl -H "Authorization: Bearer <token>" http://my-pc:8765/api/v1/status
   Settings. The serial number is not given out.
 - `estimate` is `toFull`, `toEmpty`, `charged` or null, with `estimateMinutes`,
   the same time the window shows.
+- `remoteControl` says whether **Allow remote control** is on.
 - `schema` changes only if a field changes meaning or goes away; new fields may
   be added without a change.
 
 ## Home Assistant
 
-**Over MQTT, read only.** Power Monitor can send what it reads to an MQTT broker,
+**Over MQTT.** Power Monitor can send what it reads to an MQTT broker,
 such as Home Assistant's Mosquitto add-on, and Home Assistant then finds the
 station by itself through MQTT discovery: one device per station, with a sensor
-for each value the station sends. It is off by default.
+for each value the station sends. It is off by default and only reads, unless
+you also allow remote control (below).
 
 Turn it on in Settings, under **Other apps**: enter the broker's address and
 port (1883, or 8883 with **Encrypt with TLS**) and, if the broker asks for one,
@@ -214,7 +217,7 @@ Windows trusts.
 - **Sensors:** battery level, battery power, voltage and current, capacity, time
   to full and time to empty, AC, DC and total input and output, and grid power
   and voltage, each only once the station sends it. AC and DC outputs show as on
-  or off.
+  or off, or as switches with **Allow remote control** on.
 - **Availability:** the sensors show as unavailable while Power Monitor is closed
   or can't reach the station.
 - **Topics:** the state is the local API's status JSON on
@@ -226,6 +229,32 @@ Windows trusts.
   and the queue.
 
 Names are in English, as Home Assistant's own are; you can rename them there.
+
+## Remote control
+
+**Switching AC and DC from other apps and Home Assistant.** With **Allow remote
+control** on in Settings (off by default), the local API and Home Assistant can
+switch the AC and DC outputs on and off, on stations where Power Monitor's own
+switches work. Turning an output off cuts power to whatever is plugged in, and
+nothing asks first, so only turn this on if you trust everything that can
+reach it.
+
+- **Local API:** `POST /api/v1/outputs/ac` or `/api/v1/outputs/dc` with
+  `Content-Type: application/json` and `{"on": false}`. It always needs the
+  token in the `Authorization: Bearer` header, also on the same PC. The answer
+  says whether the station confirmed it and what it reports now.
+- **Home Assistant:** the AC and DC outputs become switches. Their state is what
+  the station reports, not what was asked. Home Assistant sends `ON` or `OFF` to
+  `powermonitor/<device>/ac/set` and `.../dc/set`; anyone who can publish there
+  on your broker can switch the station, so give the broker a password. A
+  command the broker kept from before (retained) is ignored.
+- **Log:** every switch, from the window, an app or Home Assistant, is written to
+  `control.log` in the settings folder with who asked and when.
+
+```
+curl -X POST -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+     -d '{"on": false}' http://localhost:8765/api/v1/outputs/dc
+```
 
 ## Other versions
 

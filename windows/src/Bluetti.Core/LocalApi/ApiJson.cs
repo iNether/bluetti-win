@@ -13,7 +13,9 @@ namespace Bluetti.Core.LocalApi;
 /// <summary>What the app knows now, for one answer.</summary>
 /// <param name="Name">The name the user gave the station in Settings, if any.</param>
 /// <param name="Estimate">The app's own time to full or empty (averaged), as the window shows it.</param>
-public sealed record ApiState(Reading? Reading, StationInfo? Station, string? Name, bool Connected, string? Problem, Eta? Estimate, DateTimeOffset Now);
+/// <param name="RemoteControl">Settings' Allow remote control: other apps and Home Assistant may switch the outputs.</param>
+public sealed record ApiState(Reading? Reading, StationInfo? Station, string? Name, bool Connected, string? Problem, Eta? Estimate, DateTimeOffset Now,
+    bool RemoteControl = false);
 
 public static class ApiJson
 {
@@ -85,6 +87,19 @@ public static class ApiJson
             w.WriteEndObject();
         }
         w.WriteEndObject();
+        w.WriteBoolean("remoteControl", s.RemoteControl);
+    });
+
+    /// <summary>The answer to a switch: what was asked, and what the station says now.</summary>
+    public static string Switched(Output output, SwitchResult result) => Write(w =>
+    {
+        w.WriteString("output", output == Output.Ac ? "ac" : "dc");
+        w.WriteBoolean("done", result.Done);
+        w.WriteBoolean("confirmed", result.Confirmed);
+        if (result.On is { } on) w.WriteBoolean("on", on);
+        else w.WriteNull("on");
+        if (!result.Done) w.WriteString("error", result.Code);
+        w.WriteString("message", result.Message);
     });
 
     /// <summary>The history the app keeps, oldest first: minute averages, and the last hour reading by reading.</summary>

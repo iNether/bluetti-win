@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Runs the station monitor for the app: picks the source from settings, keeps
 // the history file, remembers a scanned station, and reports every change on
-// the UI thread. Read-only for now: the flyout shows the outputs but doesn't
-// switch them yet.
+// the UI thread. Runs the local API and Home Assistant over MQTT, and switches the
+// outputs for the window and, with Allow remote control on, for both of them.
 
 using Bluetti.Ble;
 using Bluetti.Core;
@@ -243,20 +243,68 @@ sealed class MonitorHost : IAsyncDisposable, IApiData
     /// Switches the AC or DC output, when the user flips its switch in the window.
     /// True once the station reports the new state. Ask before turning one off.
     /// </summary>
-    public async Task<bool> SetOutputAsync(Output output, bool on)
+    /// <summary>Switches an output and writes it to control.log. Call on the UI thread.</summary>
+    /// <param name="source">Who asked, for the log: the window unless another app or Home Assistant did.</param>
+    public async Task<bool> SetOutputAsync(Output output, bool on, string source = "Power Monitor window")
     {
         var monitor = _monitor ?? throw new InvalidOperationException(Loc.T("Not connected to the station."));
         Switching = true;
         Changed?.Invoke();
         try
         {
-            return await monitor.SetOutputAsync(output, on);
+            var confirmed = await monitor.SetOutputAsync(output, on);
+            ControlLog.Write(source, output, on, new SwitchResult("ok", Latest?.IsOn(output), confirmed, ""));
+            return confirmed;
+        }
+        catch (Exception e)
+        {
+            ControlLog.Write(source, output, on, SwitchResult.Refused("failed", StationMonitor.ShortMessage(e)));
+            throw;
         }
         finally
         {
             Switching = false;
             Changed?.Invoke();
+            PublishOut();
         }
+    }
+
+    bool IApiData.RemoteControl => _settings.RemoteControl;
+
+    /// <summary>A switch asked for by another app or Home Assistant, from their threads; runs on the UI thread like the window's.</summary>
+    async Task<SwitchResult> IApiData.SwitchAsync(Output output, bool on, string source, CancellationToken ct)
+    {
+        SwitchResult result;
+        if (!_settings.RemoteControl)
+            result = SwitchResult.Refused("remote_control_off", "Remote control is off in Power Monitor's Settings.");
+        else if (!Connected || Latest is not { } reading || _monitor is null)
+            result = SwitchResult.Refused("not_connected", "Power Monitor isn't connected to the station.");
+        else if (!reading.CanSwitch.Contains(output))
+            result = SwitchResult.Refused("not_switchable", "This station can't switch that output from Power Monitor.");
+        else if (Switching)
+            result = SwitchResult.Refused("busy", "An output is being switched; try again in a few seconds.");
+        else
+        {
+            var done = new TaskCompletionSource<SwitchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!_ui.TryEnqueue(async () =>
+                {
+                    try
+                    {
+                        // Logged inside, like the window's switches.
+                        var confirmed = await SetOutputAsync(output, on, source);
+                        done.TrySetResult(new SwitchResult("ok", Latest?.IsOn(output), confirmed,
+                            confirmed ? "Switched." : "Sent, but the station didn't confirm it."));
+                    }
+                    catch (Exception e)
+                    {
+                        done.TrySetResult(SwitchResult.Refused("failed", StationMonitor.ShortMessage(e)));
+                    }
+                }))
+                return SwitchResult.Refused("failed", "Power Monitor is closing.");
+            return await done.Task.WaitAsync(ct);
+        }
+        ControlLog.Write(source, output, on, result);
+        return result;
     }
 
     /// <summary>
@@ -311,7 +359,7 @@ sealed class MonitorHost : IAsyncDisposable, IApiData
                 if (password is null) _mqttSetupProblem = Loc.T("The saved MQTT password can't be read on this PC; enter it again in Settings.");
             }
             wanted = new MqttSettings(_settings.MqttHost.Trim(), _settings.MqttPort, _settings.MqttTls,
-                string.IsNullOrEmpty(_settings.MqttUser) ? null : _settings.MqttUser, password, _settings.MqttId!);
+                string.IsNullOrEmpty(_settings.MqttUser) ? null : _settings.MqttUser, password, _settings.MqttId!, _settings.RemoteControl);
         }
         if (wanted == _mqttSettings && (_mqtt is not null || wanted is null)) return;
         if (_mqtt is { } old)
@@ -327,7 +375,7 @@ sealed class MonitorHost : IAsyncDisposable, IApiData
         _mqtt.StatusChanged += Post;
     }
 
-    ApiState IApiData.State() => new(Latest, Station, StationName, Connected, Problem, Estimate, DateTimeOffset.Now);
+    ApiState IApiData.State() => new(Latest, Station, StationName, Connected, Problem, Estimate, DateTimeOffset.Now, _settings.RemoteControl);
 
     IReadOnlyList<HistoryPoint> IApiData.History(double seconds) => _settings.GatherData ? HistoryPoints(seconds) : [];
 

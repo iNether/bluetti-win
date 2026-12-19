@@ -44,8 +44,11 @@ public sealed class MqttClient : IAsyncDisposable
         _keepAlive = keepAlive;
     }
 
-    /// <summary>A message on a subscribed topic. Raised on the client's reading thread.</summary>
-    public event Action<string, byte[]>? Received;
+    /// <summary>
+    /// A message on a subscribed topic: topic, payload, and whether the broker kept it from
+    /// before (retained) rather than passing it on now. Raised on the client's reading thread.
+    /// </summary>
+    public event Action<string, byte[], bool>? Received;
 
     /// <summary>The link dropped (or the broker stopped answering). Raised once.</summary>
     public event Action<Exception?>? Closed;
@@ -266,7 +269,7 @@ public sealed class MqttClient : IAsyncDisposable
                     at += 2;
                     await SendAsync(0x40, [(byte)(id >> 8), (byte)id], _stop.Token); // PUBACK
                 }
-                Received?.Invoke(topic, body[at..]);
+                Received?.Invoke(topic, body[at..], (header & 1) == 1);
                 break;
             }
             // SUBACK, PINGRESP, PUBACK: nothing to do beyond noting the broker is there.

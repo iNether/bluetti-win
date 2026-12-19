@@ -98,6 +98,32 @@ public class LocalApiJsonTests
     }
 
     [Fact]
+    public void StatusSaysWhetherRemoteControlIsOn()
+    {
+        Assert.False(Parse(ApiJson.Status(new ApiState(null, null, null, false, null, null, Now))).GetProperty("remoteControl").GetBoolean());
+        Assert.True(Parse(ApiJson.Status(new ApiState(null, null, null, false, null, null, Now, RemoteControl: true))).GetProperty("remoteControl").GetBoolean());
+    }
+
+    [Fact]
+    public void EverySwitchIsLoggedWithWhoAndWhen()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"control-{Guid.NewGuid():N}.log");
+        try
+        {
+            var at = new DateTimeOffset(2026, 12, 19, 13, 40, 5, TimeSpan.FromHours(2));
+            ControlLog.Write("API from 192.168.1.20", Output.Ac, false, new SwitchResult("ok", false, true, ""), at, path);
+            ControlLog.Write("Home Assistant (MQTT)", Output.Dc, true, SwitchResult.Refused("not_connected", "no station"), at, path);
+            var lines = File.ReadAllLines(path);
+            Assert.Equal("2026-12-19 13:40:05 +02:00 API from 192.168.1.20: AC off, confirmed", lines[0]);
+            Assert.Equal("2026-12-19 13:40:05 +02:00 Home Assistant (MQTT): DC on, not_connected (no station)", lines[1]);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void TokensAreLongRandomAndSafeInAnAddress()
     {
         var a = LocalApiServer.NewToken();
@@ -134,6 +160,14 @@ public sealed class LocalApiServerTests : IAsyncLifetime
         public double LastSeconds;
         public bool Gathering => true;
         public string? OutagesJson() => Outages;
+        public bool Control;
+        public bool RemoteControl => Control;
+        public readonly List<(Output Output, bool On, string Source)> Switches = [];
+        public Task<SwitchResult> SwitchAsync(Output output, bool on, string source, CancellationToken ct)
+        {
+            lock (Switches) Switches.Add((output, on, source));
+            return Task.FromResult(new SwitchResult("ok", on, true, "Switched."));
+        }
     }
 
     const string Token = "test-token-0123456789";
@@ -270,6 +304,62 @@ public sealed class LocalApiServerTests : IAsyncLifetime
         _data.Reading = _data.Reading! with { Soc = 81 };
         _local.Publish();
         Assert.Equal(81, (await NextAsync()).GetProperty("battery").GetProperty("percent").GetDouble());
+    }
+
+    static HttpRequestMessage Switch(string url, string body, string? token = Token, string type = "application/json")
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(body, Encoding.UTF8, type) };
+        if (token is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return request;
+    }
+
+    [Fact]
+    public async Task SwitchingNeedsTheTokenEvenOnThisPc()
+    {
+        _data.Control = true;
+        using var none = Switch(Url("/api/v1/outputs/ac"), "{\"on\":false}", token: null);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _http.SendAsync(none)).StatusCode);
+        // The token in the address is fine for reading, not for switching.
+        using var inAddress = Switch(Url($"/api/v1/outputs/ac?token={Token}"), "{\"on\":false}", token: null);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _http.SendAsync(inAddress)).StatusCode);
+        Assert.Empty(_data.Switches);
+    }
+
+    [Fact]
+    public async Task SwitchingNeedsRemoteControlOn()
+    {
+        using var request = Switch(Url("/api/v1/outputs/dc"), "{\"on\":true}");
+        var response = await _http.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Contains("remote_control_off", await response.Content.ReadAsStringAsync());
+        Assert.Empty(_data.Switches);
+    }
+
+    [Theory]
+    [InlineData("{\"on\":\"yes\"}", "application/json", HttpStatusCode.BadRequest)]
+    [InlineData("{}", "application/json", HttpStatusCode.BadRequest)]
+    [InlineData("on=true", "application/x-www-form-urlencoded", HttpStatusCode.UnsupportedMediaType)]
+    public async Task SwitchingTakesOnlyJson(string body, string type, HttpStatusCode expected)
+    {
+        _data.Control = true;
+        using var request = Switch(Url("/api/v1/outputs/ac"), body, type: type);
+        Assert.Equal(expected, (await _http.SendAsync(request)).StatusCode);
+        Assert.Empty(_data.Switches);
+    }
+
+    [Fact]
+    public async Task SwitchingSaysWhatTheStationDid()
+    {
+        _data.Control = true;
+        using var request = Switch(Url("/api/v1/outputs/dc"), "{\"on\":false}");
+        var response = await _http.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var j = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+        Assert.Equal("dc", j.GetProperty("output").GetString());
+        Assert.True(j.GetProperty("confirmed").GetBoolean());
+        Assert.False(j.GetProperty("on").GetBoolean());
+        Assert.Equal((Output.Dc, false, "API on this PC"), Assert.Single(_data.Switches));
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, (await _http.GetAsync(Url("/api/v1/outputs/dc"))).StatusCode);
     }
 
     [Fact]

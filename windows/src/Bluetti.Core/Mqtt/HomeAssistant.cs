@@ -62,6 +62,13 @@ public static class HomeAssistant
         new("dc_output", "binary_sensor", "DC output", ["outputs", "dc", "on"], OnOff(["outputs", "dc", "on"]), "power"),
     ];
 
+    /// <summary>With Allow remote control on, these take the place of the AC and DC output sensors.</summary>
+    public static readonly IReadOnlyList<HaEntity> SwitchEntities =
+    [
+        new("ac_output", "switch", "AC output", ["outputs", "ac", "on"], OnOff(["outputs", "ac", "on"]), "outlet"),
+        new("dc_output", "switch", "DC output", ["outputs", "dc", "on"], OnOff(["outputs", "dc", "on"]), "outlet"),
+    ];
+
     public static readonly IReadOnlyList<HaEntity> OutageEntities =
     [
         new("outage_now", "binary_sensor", "Outage now", ["off"], OnOff(["off"]), Icon: "mdi:transmission-tower-off"),
@@ -85,7 +92,12 @@ public static class HomeAssistant
     public static string AvailabilityTopic(string installId) => $"{BaseTopic}/{installId}/availability";
     public static string StateTopic(string deviceId) => $"{BaseTopic}/{deviceId}/state";
     public static string ConnectedTopic(string deviceId) => $"{BaseTopic}/{deviceId}/connected";
-    public static string ConfigTopic(HaEntity e, string deviceId) => $"{DiscoveryPrefix}/{e.Component}/{deviceId}/{e.Key}/config";
+    public static string ConfigTopic(HaEntity e, string deviceId) => ConfigTopic(e.Component, deviceId, e.Key);
+    public static string ConfigTopic(string component, string deviceId, string key) => $"{DiscoveryPrefix}/{component}/{deviceId}/{key}/config";
+    /// <summary>Where Home Assistant sends ON or OFF for an output.</summary>
+    public static string CommandTopic(string deviceId, Output output) => $"{BaseTopic}/{deviceId}/{(output == Output.Ac ? "ac" : "dc")}/set";
+    /// <summary>The command topics of every device, for one subscription.</summary>
+    public static readonly string[] CommandFilters = [$"{BaseTopic}/+/ac/set", $"{BaseTopic}/+/dc/set"];
 
     /// <summary>True when the status has a value (not null) where the entity reads.</summary>
     public static bool Has(JsonElement status, HaEntity e)
@@ -97,8 +109,9 @@ public static class HomeAssistant
     }
 
     /// <param name="availability">Topics that all have to say "online" for the entity to be available.</param>
+    /// <param name="commandTopic">For a switch: where Home Assistant sends ON and OFF.</param>
     public static string Config(HaEntity e, string deviceId, string stateTopic, IReadOnlyList<string> availability,
-        (string Name, string? Manufacturer, string? Model) device)
+        (string Name, string? Manufacturer, string? Model) device, string? commandTopic = null)
     {
         using var ms = new MemoryStream();
         using (var w = new Utf8JsonWriter(ms))
@@ -109,6 +122,14 @@ public static class HomeAssistant
             w.WriteString("unique_id", $"{deviceId}_{e.Key}");
             w.WriteString("state_topic", stateTopic);
             w.WriteString("value_template", e.Template);
+            if (commandTopic is not null)
+            {
+                w.WriteString("command_topic", commandTopic);
+                w.WriteString("payload_on", "ON");
+                w.WriteString("payload_off", "OFF");
+                w.WriteString("state_on", "ON");
+                w.WriteString("state_off", "OFF");
+            }
             if (e.DeviceClass is { } dc) w.WriteString("device_class", dc);
             if (e.Unit is { } u) w.WriteString("unit_of_measurement", u);
             if (e.StateClass is { } sc) w.WriteString("state_class", sc);
