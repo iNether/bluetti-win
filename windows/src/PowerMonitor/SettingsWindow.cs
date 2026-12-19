@@ -11,6 +11,7 @@ using Bluetti.Ble;
 using Bluetti.Core;
 using Bluetti.Core.Brands;
 using Bluetti.Core.Inverters;
+using Bluetti.Core.LocalApi;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
@@ -70,6 +71,19 @@ sealed class SettingsWindow : Window
     readonly TextBlock _intervalNote = new() { Style = Style("CaptionTextBlockStyle"), TextWrapping = TextWrapping.Wrap };
     readonly ToggleSwitch _keepConnected = new();
     readonly ToggleSwitch _gather = new();
+
+    // The local API, for other apps and scripts.
+    readonly ToggleSwitch _api = new();
+    readonly NumberBox _apiPort = new() { Header = Loc.T("Port"), Minimum = LocalApiServer.MinPort, Maximum = 65535, Width = 120,
+        HorizontalAlignment = HorizontalAlignment.Left, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Hidden };
+    readonly ToggleSwitch _apiLan = new();
+    readonly TextBox _apiToken = new() { Header = Loc.T("Token"), IsReadOnly = true, Width = 380, HorizontalAlignment = HorizontalAlignment.Left,
+        FontFamily = new FontFamily("Consolas") };
+    readonly Button _apiCopy = new() { Content = Loc.T("Copy"), VerticalAlignment = VerticalAlignment.Bottom };
+    readonly Button _apiNewToken = new() { Content = Loc.T("New token"), VerticalAlignment = VerticalAlignment.Bottom };
+    readonly TextBlock _apiNote = new() { Style = Style("CaptionTextBlockStyle"), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
+        MaxWidth = 480, HorizontalAlignment = HorizontalAlignment.Left };
+    readonly StackPanel _apiPanel = new() { Spacing = 16 };
     readonly ToggleSwitch _showChart = new();
     readonly ToggleSwitch _debugLog = new();
     readonly ComboBox _saveEvery = new() { Header = Loc.T("Save the history every"), Width = 260 };
@@ -133,7 +147,7 @@ sealed class SettingsWindow : Window
         AppIcon.Apply(AppWindow);
         SystemBackdrop = new MicaBackdrop();
 
-        foreach (var t in new[] { _scanStatus, _testStatus, _intervalNote, _packsNote, _gridWifiNote, _queueStatus, _nameNote, _addressNote, _inverterNote, _inverterHelp })
+        foreach (var t in new[] { _scanStatus, _testStatus, _intervalNote, _packsNote, _gridWifiNote, _queueStatus, _nameNote, _addressNote, _inverterNote, _inverterHelp, _apiNote })
             _theme.Set(t, TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
         _theme.Set(_error, TextBlock.ForegroundProperty, "SystemFillColorCriticalBrush");
 
@@ -160,6 +174,39 @@ sealed class SettingsWindow : Window
             // Showing or hiding the chart is a choice only while there's data for it.
             _showChart.Visibility = _gather.IsOn ? Visibility.Visible : Visibility.Collapsed;
         };
+        Describe(_api, Loc.T("Local API"), null,
+            Loc.T("Lets other apps and scripts read what Power Monitor reads, as JSON over HTTP. The README lists what it serves."));
+        Describe(_apiLan, Loc.T("Answer on the home network"),
+            Loc.T("Other devices need the token. Windows may ask to let Power Monitor through the firewall."),
+            Loc.T("Off: only apps on this PC can reach it."));
+        Tip(_apiToken, Loc.T("Send it as \"Authorization: Bearer\" and the token. Other devices on the network need it."));
+        Tip(_apiNewToken, Loc.T("Apps that use the old token need the new one."));
+        _api.Toggled += (_, _) =>
+        {
+            if (_api.IsOn && string.IsNullOrEmpty(_draft.LocalApiToken)) _draft = _draft with { LocalApiToken = LocalApiServer.NewToken() };
+            ShowApi();
+        };
+        _apiLan.Toggled += (_, _) => ShowApi();
+        _apiPort.ValueChanged += (_, _) => ShowApi();
+        _apiNewToken.Click += (_, _) =>
+        {
+            _draft = _draft with { LocalApiToken = LocalApiServer.NewToken() };
+            ShowApi();
+        };
+        _apiCopy.Click += (_, _) =>
+        {
+            var package = new Windows.ApplicationModel.DataTransfer.DataPackage();
+            package.SetText(_apiToken.Text);
+            Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+        };
+        var tokenRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        tokenRow.Children.Add(_apiToken);
+        tokenRow.Children.Add(_apiCopy);
+        tokenRow.Children.Add(_apiNewToken);
+        _apiPanel.Children.Add(_apiPort);
+        _apiPanel.Children.Add(_apiLan);
+        _apiPanel.Children.Add(tokenRow);
+        _apiPanel.Children.Add(_apiNote);
         Describe(_batteryOnStrip, Loc.T("Battery icon on the taskbar"), null,
             Loc.T("Left of the text, like the weather's icon. Red below 20 % unless charging."));
         Describe(_gridOnStrip, Loc.T("Show grid voltage while charging"), null,
@@ -365,6 +412,7 @@ sealed class SettingsWindow : Window
         _outagePanel.Children.Insert(_outagePanel.Children.IndexOf(_outageCredit), _scheduleColours);
         _outagePanel.Children.Add(_onlyPanel);
         root.Children.Add(Group(Loc.T("Planned outages"), _outagesOn, _outagePanel));
+        root.Children.Add(Group(Loc.T("Other apps"), _api, _apiPanel));
         var scroll = new ScrollViewer { Content = root };
         var shadow = new ThemeShadow();
         shadow.Receivers.Add(scroll);
@@ -414,6 +462,10 @@ sealed class SettingsWindow : Window
         _gather.IsOn = _draft.GatherData;
         _showChart.IsOn = _draft.ShowChart;
         _debugLog.IsOn = _draft.DebugLog;
+        _api.IsOn = _draft.LocalApi;
+        _apiLan.IsOn = _draft.LocalApiLan;
+        _apiPort.Value = _draft.LocalApiPort;
+        ShowApi();
         _showChart.Visibility = _draft.GatherData ? Visibility.Visible : Visibility.Collapsed;
         _saveEvery.SelectedIndex = Math.Max(0, Array.IndexOf(AppSettings.SaveChoices, _draft.HistorySaveMinutes));
         _saveEvery.IsEnabled = _gather.IsOn;
@@ -919,6 +971,19 @@ sealed class SettingsWindow : Window
         }
     }
 
+    /// <summary>The API's part of Settings follows its switch; the note says where to read it.</summary>
+    void ShowApi()
+    {
+        _apiPanel.Visibility = _api.IsOn ? Visibility.Visible : Visibility.Collapsed;
+        _apiToken.Text = _draft.LocalApiToken ?? "";
+        var port = double.IsNaN(_apiPort.Value) ? LocalApiServer.DefaultPort : (int)_apiPort.Value;
+        var lines = new List<string> { Loc.F("On this PC: {0}", $"http://localhost:{port}/api/v1/status") };
+        if (_apiLan.IsOn) lines.Add(Loc.F("From other devices, with the token: {0}", $"http://{Environment.MachineName.ToLowerInvariant()}:{port}/api/v1/status"));
+        // Only while it's the running setup: a changed port isn't tried until Save.
+        if (_host.ApiProblem is { } problem && _host.Settings.LocalApiPort == port) lines.Add(problem);
+        _apiNote.Text = string.Join("\n", lines);
+    }
+
     static void OpenFolder(string path)
     {
         try
@@ -997,6 +1062,10 @@ sealed class SettingsWindow : Window
             GatherData = _gather.IsOn,
             ShowChart = _showChart.IsOn,
             DebugLog = _debugLog.IsOn,
+            LocalApi = _api.IsOn,
+            LocalApiLan = _apiLan.IsOn,
+            LocalApiPort = double.IsNaN(_apiPort.Value) ? LocalApiServer.DefaultPort
+                : (int)Math.Clamp(Math.Round(_apiPort.Value), LocalApiServer.MinPort, 65535),
             HistorySaveMinutes = _saveEvery.SelectedIndex >= 0 ? AppSettings.SaveChoices[_saveEvery.SelectedIndex] : 30,
             HistoryKeepMinutes = _keep.SelectedIndex >= 0 ? AppSettings.KeepChoices[_keep.SelectedIndex] : 1440,
             ChartTopWatts = _fit.SelectedIndex == 1 && !double.IsNaN(_fitTop.Value)
