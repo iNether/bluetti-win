@@ -144,6 +144,7 @@ and leaves the old folder in place:
   of minutes the app no longer keeps. Earlier builds' `history.json` is read
   once and replaced by it.
 - `connection.log` and `taskbar.log`: only while **Debug log** is on in Settings.
+- `control.log`: each switch of the AC or DC output, from the window, the local API or Home Assistant, with who asked and when. Kept under 256 KB (the older half moves to `control.old.log`).
 
 Delete the folder to start over.
 

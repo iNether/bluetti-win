@@ -10,7 +10,8 @@ using Bluetti.Core.LocalApi;
 namespace Bluetti.Core.Mqtt;
 
 /// <param name="Password">Already decrypted; only kept in memory.</param>
-public sealed record MqttSettings(string Host, int Port, bool Tls, string? User, string? Password, string InstallId)
+/// <param name="Control">Settings' Allow remote control: the outputs show as switches that Home Assistant can flip.</param>
+public sealed record MqttSettings(string Host, int Port, bool Tls, string? User, string? Password, string InstallId, bool Control = false)
 {
     public override string ToString() => $"{Host}:{Port}{(Tls ? " TLS" : "")}";
 }
@@ -81,7 +82,7 @@ public sealed class MqttBridge : IAsyncDisposable
                 client.Received += OnReceived;
                 _client = client;
                 await client.PublishAsync(will, HomeAssistant.Online, retain: true, ct);
-                await client.SubscribeAsync([HomeAssistant.StatusTopic], ct);
+                await client.SubscribeAsync(_settings.Control ? [HomeAssistant.StatusTopic, .. HomeAssistant.CommandFilters] : [HomeAssistant.StatusTopic], ct);
                 attempt = 0;
                 SetStatus(true, null);
                 _log?.Invoke($"MQTT: connected to {_settings}.");
@@ -125,13 +126,38 @@ public sealed class MqttBridge : IAsyncDisposable
         StatusChanged?.Invoke();
     }
 
-    void OnReceived(string topic, byte[] payload)
+    void OnReceived(string topic, byte[] payload, bool retained)
     {
-        if (topic == HomeAssistant.StatusTopic && System.Text.Encoding.UTF8.GetString(payload) == HomeAssistant.Online)
+        var text = System.Text.Encoding.UTF8.GetString(payload).Trim();
+        if (topic == HomeAssistant.StatusTopic)
         {
-            _reannounce = true;
-            Publish();
+            if (text == HomeAssistant.Online)
+            {
+                _reannounce = true;
+                Publish();
+            }
+            return;
         }
+        // A command kept on the broker from before would switch the station at every
+        // reconnect: only commands sent now count.
+        if (retained || !_settings.Control || _deviceId is not { } id) return;
+        Output? output = topic == HomeAssistant.CommandTopic(id, Output.Ac) ? Output.Ac
+            : topic == HomeAssistant.CommandTopic(id, Output.Dc) ? Output.Dc : null;
+        bool? on = text.Equals("ON", StringComparison.OrdinalIgnoreCase) ? true
+            : text.Equals("OFF", StringComparison.OrdinalIgnoreCase) ? false : null;
+        if (output is not { } o || on is not { } value) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var result = await _data.SwitchAsync(o, value, "Home Assistant (MQTT)", _stop.Token);
+                _log?.Invoke($"MQTT: {(o == Output.Ac ? "AC" : "DC")} {(value ? "on" : "off")} from Home Assistant: {result.Code}.");
+            }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            // The state shows what the station did, whether it switched or not.
+            Publish();
+        });
     }
 
     /// <summary>Announces what's new and sends the state.</summary>
@@ -160,12 +186,30 @@ public sealed class MqttBridge : IAsyncDisposable
             var connected = HomeAssistant.ConnectedTopic(id);
             foreach (var e in HomeAssistant.StationEntities)
             {
-                var key = $"{id}/{e.Key}";
+                // An output the station can switch is a switch while remote control is on, and a sensor otherwise.
+                var output = e.Key == "ac_output" ? Output.Ac : e.Key == "dc_output" ? Output.Dc : (Output?)null;
+                var entity = e;
+                string? command = null;
+                if (output is { } o)
+                {
+                    var asSwitch = _settings.Control && reading?.CanSwitch.Contains(o) == true;
+                    if (asSwitch)
+                    {
+                        entity = HomeAssistant.SwitchEntities.Single(x => x.Key == e.Key);
+                        command = HomeAssistant.CommandTopic(id, o);
+                    }
+                    // Take the other kind away, once per connection: an empty retained config removes it.
+                    var other = asSwitch ? "binary_sensor" : "switch";
+                    bool clear;
+                    lock (_announced) clear = _announced.Add($"{id}/clear/{other}/{e.Key}");
+                    if (clear) await client.PublishAsync(HomeAssistant.ConfigTopic(other, id, e.Key), [], retain: true, ct);
+                }
+                var key = $"{id}/{entity.Component}/{entity.Key}";
                 bool fresh;
-                lock (_announced) fresh = !_announced.Contains(key) && HomeAssistant.Has(doc.RootElement, e);
+                lock (_announced) fresh = !_announced.Contains(key) && HomeAssistant.Has(doc.RootElement, entity);
                 if (!fresh) continue;
-                await client.PublishAsync(HomeAssistant.ConfigTopic(e, id),
-                    HomeAssistant.Config(e, id, stateTopic, [install, connected], (state.Name ?? model, brand, model)), retain: true, ct);
+                await client.PublishAsync(HomeAssistant.ConfigTopic(entity, id),
+                    HomeAssistant.Config(entity, id, stateTopic, [install, connected], (state.Name ?? model, brand, model), command), retain: true, ct);
                 lock (_announced) _announced.Add(key);
             }
             await client.PublishAsync(stateTopic, json, retain: true, ct);

@@ -98,6 +98,7 @@ sealed class SettingsWindow : Window
     readonly TextBlock _mqttNote = new() { Style = Style("CaptionTextBlockStyle"), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
         MaxWidth = 480, HorizontalAlignment = HorizontalAlignment.Left };
     readonly StackPanel _mqttPanel = new() { Spacing = 16 };
+    readonly ToggleSwitch _remote = new();
     readonly ToggleSwitch _showChart = new();
     readonly ToggleSwitch _debugLog = new();
     readonly ComboBox _saveEvery = new() { Header = Loc.T("Save the history every"), Width = 260 };
@@ -224,6 +225,9 @@ sealed class SettingsWindow : Window
         Describe(_mqtt, Loc.T("Home Assistant over MQTT"), null,
             Loc.T("Sends what Power Monitor reads to an MQTT broker, where Home Assistant finds the station by itself. Only reads."));
         Describe(_mqttTls, Loc.T("Encrypt with TLS"), null, Loc.T("The broker needs a certificate Windows trusts."));
+        Describe(_remote, Loc.T("Allow remote control"),
+            Loc.T("Apps with the token and Home Assistant can switch the AC and DC outputs. Turning one off cuts power to what's plugged in, without asking."),
+            Loc.T("Every switch is written to control.log in the settings folder, with who asked and when."));
         _mqtt.Toggled += (_, _) => ShowMqtt();
         _mqttTls.Toggled += (_, _) =>
         {
@@ -446,7 +450,7 @@ sealed class SettingsWindow : Window
         _outagePanel.Children.Insert(_outagePanel.Children.IndexOf(_outageCredit), _scheduleColours);
         _outagePanel.Children.Add(_onlyPanel);
         root.Children.Add(Group(Loc.T("Planned outages"), _outagesOn, _outagePanel));
-        root.Children.Add(Group(Loc.T("Other apps"), _api, _apiPanel, _mqtt, _mqttPanel));
+        root.Children.Add(Group(Loc.T("Other apps"), _api, _apiPanel, _mqtt, _mqttPanel, _remote));
         var scroll = new ScrollViewer { Content = root };
         var shadow = new ThemeShadow();
         shadow.Receivers.Add(scroll);
@@ -500,6 +504,7 @@ sealed class SettingsWindow : Window
         _apiLan.IsOn = _draft.LocalApiLan;
         _apiPort.Value = _draft.LocalApiPort;
         ShowApi();
+        _remote.IsOn = _draft.RemoteControl;
         _mqtt.IsOn = _draft.Mqtt;
         _mqttHost.Text = _draft.MqttHost;
         _mqttPort.Value = _draft.MqttPort;
@@ -1127,6 +1132,7 @@ sealed class SettingsWindow : Window
             LocalApiLan = _apiLan.IsOn,
             LocalApiPort = double.IsNaN(_apiPort.Value) ? LocalApiServer.DefaultPort
                 : (int)Math.Clamp(Math.Round(_apiPort.Value), LocalApiServer.MinPort, 65535),
+            RemoteControl = _remote.IsOn,
             Mqtt = _mqtt.IsOn,
             MqttHost = mqttHost,
             MqttPort = double.IsNaN(_mqttPort.Value) ? (_mqttTls.IsOn ? MqttBridge.DefaultTlsPort : MqttBridge.DefaultPort)

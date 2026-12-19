@@ -130,6 +130,12 @@ public sealed record AppSettings
     public Bluetti.Core.LocalApi.ApiOptions? LocalApiOptions =>
         LocalApi && !string.IsNullOrEmpty(LocalApiToken) ? new(LocalApiPort, LocalApiLan, LocalApiToken) : null;
 
+    /// <summary>
+    /// Allow remote control: apps with the API's token and Home Assistant may switch the AC
+    /// and DC outputs. Off by default; every switch is written to control.log.
+    /// </summary>
+    public bool RemoteControl { get; set; }
+
     /// <summary>Home Assistant over MQTT (<see cref="Mqtt.MqttBridge"/>). Off by default.</summary>
     public bool Mqtt { get; set; }
     public string MqttHost { get; set; } = "";
